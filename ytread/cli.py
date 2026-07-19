@@ -331,13 +331,20 @@ def save_cache(path: Path, raw: str) -> None:
 
 # ---------- whisper fallback ----------
 
-def confirm_spend(info: dict, args) -> None:
-    """Show the estimated cost and get consent before calling a paid API."""
+def confirm_spend(info: dict, args, provider) -> None:
+    """Show the estimated cost and get consent before calling a paid API.
+
+    The local provider spends nothing, so it never prompts.
+    """
     from . import whisper
 
-    cost, length = whisper.estimate_cost(info.get("duration"))
+    if provider.is_local:
+        note(f"transcribing locally with {provider.model} on {provider.device}, no cost")
+        return
+
+    cost, length = whisper.estimate_cost(info.get("duration"), provider)
     estimate = f"about ${cost:.2f}" if cost else "an unknown amount"
-    note(f"transcribing audio ({length}) will cost {estimate} at list price")
+    note(f"transcribing {length} via {provider.name} costs {estimate} at list price")
 
     if args.yes:
         return
@@ -352,11 +359,16 @@ def confirm_spend(info: dict, args) -> None:
 
 
 def run_whisper(info: dict, args) -> str:
-    """Transcribe the audio instead of reading captions. Costs money."""
+    """Transcribe the audio instead of reading captions."""
     from . import whisper
 
+    try:
+        provider = whisper.resolve(args.provider)
+    except whisper.WhisperError as exc:
+        die(str(exc))
+
     video_id = info.get("id", "video")
-    cached = CACHE_DIR / f"{video_id}.whisper.json"
+    cached = CACHE_DIR / f"{video_id}.{provider.name}.json"
 
     sections = None
     if not args.no_cache:
@@ -369,17 +381,17 @@ def run_whisper(info: dict, args) -> str:
                 sections = None
 
     if sections is None:
-        confirm_spend(info, args)
+        confirm_spend(info, args, provider)
         try:
             sections = whisper.transcribe_video(
-                info, args.url, CACHE_DIR, args.keep_audio, note
+                info, args.url, CACHE_DIR, args.keep_audio, note, provider
             )
         except whisper.WhisperError as exc:
             die(str(exc))
         # Cached so re-running with different formatting flags never re-bills.
         save_cache(cached, json.dumps(sections))
 
-    return render(info, sections, f"audio transcription ({whisper.MODEL})", args)
+    return render(info, sections, f"audio transcription ({provider.name}/{provider.model})", args)
 
 
 def emit(markdown: str, args) -> None:
@@ -408,11 +420,19 @@ def main() -> int:
         help="transcribe the audio instead of using captions (downloads audio, "
              "calls OpenAI, costs money)",
     )
+    parser.add_argument(
+        "--provider", default=None,
+        help="transcription backend for --whisper: groq (default, cheap, free tier) | "
+             "openai | local (free, slower, nothing leaves the machine)",
+    )
     parser.add_argument("--yes", action="store_true", help="skip the cost confirmation")
     parser.add_argument(
         "--keep-audio", action="store_true", help="keep the downloaded audio file"
     )
     args = parser.parse_args()
+    if args.provider is None:
+        from . import whisper
+        args.provider = whisper.DEFAULT_PROVIDER
 
     info = fetch_info(args.url)
 

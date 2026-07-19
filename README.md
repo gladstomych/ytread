@@ -63,24 +63,47 @@ little. `ytread` says so and points you at the fallback.
 
 ### `--whisper`
 
-Downloads the audio and transcribes it with OpenAI instead. Opt-in, because
-unlike the caption path it is slow and costs money.
+Downloads the audio and transcribes it. Opt-in, because unlike the caption
+path it is slow and may cost money.
 
 ```sh
-ytread <url> --whisper           # asks before spending
-ytread <url> --whisper --yes     # skip the prompt
+ytread <url> --whisper                    # groq by default
+ytread <url> --whisper --provider local   # free, nothing leaves the machine
+ytread <url> --whisper --yes              # skip the confirmation
 ```
 
-It prints an estimate first and waits for confirmation:
+| `--provider` | Cost per hour of audio | Notes |
+|---|---|---|
+| `groq` (default) | ~$0.04 | `whisper-large-v3-turbo`, fast, has a free tier |
+| `openai` | ~$0.18 | `gpt-4o-mini-transcribe` |
+| `local` | free | `faster-whisper` here, slow on CPU, no upload cap |
+
+Prices are list rates as of writing and drift; they only drive the estimate
+shown before spending. Set `YTREAD_RATE_PER_MIN` to correct it.
+
+Paid providers print an estimate and wait for confirmation. `local` never
+prompts, since it spends nothing:
 
 ```
-ytread: transcribing audio (19 min) will cost about $0.06 at list price
+ytread: transcribing 19 min via groq costs about $0.01 at list price
 ytread: proceed? [y/N]
 ```
 
-Requires `ffmpeg`. The API key is resolved the same way `whisper-dictation`
-does it, so a key already in KWallet is reused with no extra setup:
-`OPENAI_API_KEY`, then `OPENAI_API_KEY_CMD`, then `secret-tool`.
+It refuses outright if stdin is not a terminal, unless `--yes` is passed.
+
+Requires `ffmpeg`. Keys are resolved as `YTREAD_API_KEY`, then
+`OPENAI_API_KEY`, then `OPENAI_API_KEY_CMD`, then `secret-tool` under the
+provider's own attribute, so each provider gets its own wallet entry:
+
+```sh
+secret-tool store --label='Groq API key' service groq-api-key
+```
+
+For `local`, install the extra:
+
+```sh
+uv tool install --force --with faster-whisper ~/dev/ytread
+```
 
 How it works, and why it is small:
 
@@ -96,11 +119,12 @@ How it works, and why it is small:
   fragile, and allows `gpt-4o-mini-transcribe`, which is cheaper than
   `whisper-1` and cannot return timestamps anyway.
 
-Results are cached in `~/.cache/ytread/<id>.whisper.json`, so re-running with
-different formatting flags never bills you twice.
+Results are cached per provider in `~/.cache/ytread/<id>.<provider>.json`, so
+re-running with different formatting flags never bills you twice.
 
-Config: `YTREAD_WHISPER_MODEL`, `YTREAD_RATE_PER_MIN` (estimate only),
-`OPENAI_BASE_URL`, `YTREAD_HTTP_TIMEOUT`.
+Config: `YTREAD_PROVIDER`, `YTREAD_WHISPER_MODEL`, `YTREAD_RATE_PER_MIN`
+(estimate only), `OPENAI_BASE_URL`, `YTREAD_LOCAL_DEVICE`,
+`YTREAD_HTTP_TIMEOUT`.
 
 ## Notes
 
