@@ -116,8 +116,13 @@ MAX_SEGMENT_SEC = MAX_UPLOAD_BYTES / BYTES_PER_SEC
 MIN_SEGMENT_SEC = 60.0
 
 HTTP_TIMEOUT = int(os.environ.get("YTREAD_HTTP_TIMEOUT", "600"))
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 5
 RETRY_BACKOFF_S = 2.0
+# Providers rate limit per minute (Groq's free tier allows 20 requests/min), so
+# a heavily chaptered video can outrun the limit. Recovering needs a wait on
+# the order of the window itself, not a couple of seconds, and the server tells
+# us how long to wait via Retry-After.
+MAX_RETRY_WAIT_S = 90.0
 
 
 class WhisperError(Exception):
@@ -275,7 +280,23 @@ def plan_segments(info: dict, provider: Provider) -> list[tuple[str, float, floa
 
 # ---------- transcription ----------
 
-def transcribe_remote(path: Path, provider: Provider, api_key: str) -> str:
+def _retry_wait(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """How long to wait before retrying, preferring the server's own advice.
+
+    Retry-After may be seconds or an HTTP date; only the numeric form is worth
+    honouring here. Falls back to linear backoff, and is capped so a bad header
+    cannot stall the run indefinitely.
+    """
+    raw = exc.headers.get("retry-after") if exc.headers else None
+    if raw:
+        try:
+            return min(float(raw.strip()) + 1.0, MAX_RETRY_WAIT_S)
+        except ValueError:
+            pass
+    return min(RETRY_BACKOFF_S * attempt, MAX_RETRY_WAIT_S)
+
+
+def transcribe_remote(path: Path, provider: Provider, api_key: str, note=None) -> str:
     """POST one audio file to an OpenAI-compatible endpoint, return its text.
 
     Hand-rolled multipart so no vendor SDK is needed. response_format=text
@@ -325,7 +346,12 @@ def transcribe_remote(path: Path, provider: Provider, api_key: str) -> str:
             body = exc.read().decode("utf-8", "replace").strip()
             transient = exc.code == 429 or 500 <= exc.code < 600
             if transient and attempt < MAX_ATTEMPTS:
-                time.sleep(RETRY_BACKOFF_S * attempt)
+                wait = _retry_wait(exc, attempt)
+                if note:
+                    reason = "rate limited" if exc.code == 429 else f"error {exc.code}"
+                    note(f"  {provider.name} {reason}, waiting {wait:.0f}s "
+                         f"(attempt {attempt}/{MAX_ATTEMPTS})")
+                time.sleep(wait)
                 continue
             raise WhisperError(_http_message(exc.code, body, provider)) from exc
         except urllib.error.URLError as exc:
@@ -410,7 +436,7 @@ def transcribe_video(info: dict, url: str, cache_dir: Path, keep_audio: bool,
             if provider.is_local:
                 text = transcribe_local(encoded, provider)
             else:
-                text = transcribe_remote(encoded, provider, api_key)
+                text = transcribe_remote(encoded, provider, api_key, note)
             if text:
                 sections.append((title, text))
     finally:
