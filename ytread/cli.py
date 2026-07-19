@@ -277,29 +277,35 @@ def format_duration(seconds) -> str:
     return f"{hours} h {minutes} min" if hours else f"{minutes} min"
 
 
-def build_markdown(info: dict, cues, kind: str, langcode: str, args) -> str:
+def render(info: dict, sections: list[tuple[str, str]], source: str, args) -> str:
+    """Assemble the final markdown from (heading, raw text) sections."""
     title = info.get("title") or "Untitled"
     uploader = info.get("uploader") or ""
     url = info.get("webpage_url") or ""
     duration = format_duration(info.get("duration"))
 
     meta = " | ".join(x for x in (uploader, duration, f"[video]({url})" if url else "") if x)
-    source = "uploader captions" if kind == "manual" else f"auto-captions ({langcode})"
 
     out = [f"# {title}", ""]
     if meta:
         out += [f"*{meta}*", ""]
     out += [f"> Source: {source}. Transcribed text, lightly reformatted.", ""]
 
-    chapters = [] if args.plain else (info.get("chapters") or [])
-    for heading, body in split_by_chapters(cues, chapters):
+    for heading, body in sections:
         body = reflow(clean(body, args.no_fillers))
         if not body:
             continue
-        if heading:
+        if heading and not args.plain:
             out += [f"## {heading}", ""]
         out += [body, ""]
     return "\n".join(out).rstrip() + "\n"
+
+
+def build_markdown(info: dict, cues, kind: str, langcode: str, args) -> str:
+    chapters = [] if args.plain else (info.get("chapters") or [])
+    sections = split_by_chapters(cues, chapters)
+    source = "uploader captions" if kind == "manual" else f"auto-captions ({langcode})"
+    return render(info, sections, source, args)
 
 
 # ---------- cache ----------
@@ -323,6 +329,67 @@ def save_cache(path: Path, raw: str) -> None:
         note(f"could not cache captions: {exc}")
 
 
+# ---------- whisper fallback ----------
+
+def confirm_spend(info: dict, args) -> None:
+    """Show the estimated cost and get consent before calling a paid API."""
+    from . import whisper
+
+    cost, length = whisper.estimate_cost(info.get("duration"))
+    estimate = f"about ${cost:.2f}" if cost else "an unknown amount"
+    note(f"transcribing audio ({length}) will cost {estimate} at list price")
+
+    if args.yes:
+        return
+    if not sys.stdin.isatty():
+        die("refusing to spend without confirmation; pass --yes to proceed")
+    try:
+        answer = input("ytread: proceed? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        die("aborted")
+    if answer not in ("y", "yes"):
+        die("aborted", code=0)
+
+
+def run_whisper(info: dict, args) -> str:
+    """Transcribe the audio instead of reading captions. Costs money."""
+    from . import whisper
+
+    video_id = info.get("id", "video")
+    cached = CACHE_DIR / f"{video_id}.whisper.json"
+
+    sections = None
+    if not args.no_cache:
+        raw = load_cached(cached)
+        if raw:
+            try:
+                sections = [tuple(s) for s in json.loads(raw)]
+                note("using cached transcription (no new charge)")
+            except (ValueError, TypeError):
+                sections = None
+
+    if sections is None:
+        confirm_spend(info, args)
+        try:
+            sections = whisper.transcribe_video(
+                info, args.url, CACHE_DIR, args.keep_audio, note
+            )
+        except whisper.WhisperError as exc:
+            die(str(exc))
+        # Cached so re-running with different formatting flags never re-bills.
+        save_cache(cached, json.dumps(sections))
+
+    return render(info, sections, f"audio transcription ({whisper.MODEL})", args)
+
+
+def emit(markdown: str, args) -> None:
+    if args.output:
+        Path(args.output).write_text(markdown, encoding="utf-8")
+        note(f"wrote {args.output} ({len(markdown.split())} words)")
+    else:
+        sys.stdout.write(markdown)
+
+
 # ---------- main ----------
 
 def main() -> int:
@@ -338,24 +405,30 @@ def main() -> int:
     parser.add_argument("--no-cache", action="store_true", help="re-fetch even if cached")
     parser.add_argument(
         "--whisper", action="store_true",
-        help="(not implemented) transcribe the audio when no captions exist",
+        help="transcribe the audio instead of using captions (downloads audio, "
+             "calls OpenAI, costs money)",
+    )
+    parser.add_argument("--yes", action="store_true", help="skip the cost confirmation")
+    parser.add_argument(
+        "--keep-audio", action="store_true", help="keep the downloaded audio file"
     )
     args = parser.parse_args()
 
     info = fetch_info(args.url)
+
+    if args.whisper:
+        markdown = run_whisper(info, args)
+        emit(markdown, args)
+        return 0
+
     kind, langcode, formats = pick_track(info, args.lang)
 
     if not kind:
-        if args.whisper:
-            die(
-                "no captions, and --whisper is not implemented yet.\n"
-                "  Transcribing audio is a deliberate non-goal for now: captions cover\n"
-                "  almost every speech-heavy video. Open an issue if you hit this often."
-            )
         die(
-            f"no captions available for this video.\n"
-            f"  The uploader may have disabled them, the language may not be covered\n"
-            f"  by YouTube's ASR, or the upload may be too recent for auto-captions."
+            "no captions available for this video.\n"
+            "  The uploader may have disabled them, the language may not be covered\n"
+            "  by YouTube's ASR, or the upload may be too recent for auto-captions.\n"
+            "  Re-run with --whisper to transcribe the audio instead (costs money)."
         )
 
     fmt = choose_format(formats)
@@ -379,13 +452,7 @@ def main() -> int:
         die("caption track parsed to nothing; try --no-cache, or a different --lang")
 
     markdown = build_markdown(info, cues, kind, langcode, args)
-
-    if args.output:
-        Path(args.output).write_text(markdown, encoding="utf-8")
-        words = len(markdown.split())
-        note(f"wrote {args.output} ({words} words)")
-    else:
-        sys.stdout.write(markdown)
+    emit(markdown, args)
     return 0
 
 
