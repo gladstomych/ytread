@@ -45,6 +45,9 @@ FILLER_WORDS = re.compile(r"\b(?:u+m+|u+h+|e+rh?m+|hm+)\b[,.]?\s*", re.I)
 FILLER_PHRASES = re.compile(r"\b(?:you know|i mean)\b\s*,\s*", re.I)
 
 WORDS_PER_PARAGRAPH = 90
+# A section's leftover sentences would otherwise trail as a stub paragraph of a
+# line or two. Anything shorter than this is folded into the previous one.
+MIN_TAIL_WORDS = 25
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -239,7 +242,11 @@ def reflow(text: str) -> str:
                 paragraphs.append(" ".join(current))
                 current, count = [], 0
         if current:
-            paragraphs.append(" ".join(current))
+            tail = " ".join(current)
+            if paragraphs and count < MIN_TAIL_WORDS:
+                paragraphs[-1] = f"{paragraphs[-1]} {tail}"
+            else:
+                paragraphs.append(tail)
     else:
         words = text.split()
         for i in range(0, len(words), WORDS_PER_PARAGRAPH):
